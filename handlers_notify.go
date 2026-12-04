@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -37,6 +38,49 @@ var (
 func registerNotifyRoutes(r *gin.Engine) {
 	r.POST("/api/notify/test", notifyTestHandler)
 	r.POST("/api/notify/digest", notifyDigestHandler)
+}
+
+// livePushTimes live_reply 推送滑动窗口限流（钉钉机器人上限 20 条/分钟，留余量）
+var (
+	livePushTimes   []time.Time
+	livePushSaveMu  sync.Mutex
+)
+
+// pushLiveAnalysis live_reply 分析完成后的钉钉推送：
+// 通知未配置时静默返回（此时调用方——微信桥——只投递不推送的形态）；
+// 带滑动窗口限流，防止消息风暴触发钉钉机器人频控。
+func pushLiveAnalysis(req liveAnalyzeRequest, output string) error {
+	if notifyWebhook == "" {
+		return nil
+	}
+	livePushSaveMu.Lock()
+	now := time.Now()
+	kept := livePushTimes[:0]
+	for _, t := range livePushTimes {
+		if now.Sub(t) < time.Minute {
+			kept = append(kept, t)
+		}
+	}
+	livePushTimes = kept
+	if len(livePushTimes) >= 18 {
+		livePushSaveMu.Unlock()
+		return fmt.Errorf("钉钉推送限流（>=18 条/分钟），本次分析已入库但推送丢弃")
+	}
+	livePushTimes = append(livePushTimes, now)
+	livePushSaveMu.Unlock()
+
+	// 组装推送文本：会话名 + 最新一条消息引用 + 分析输出
+	text := output
+	if len(req.Messages) > 0 {
+		last := req.Messages[len(req.Messages)-1]
+		text = fmt.Sprintf("> %s：%s\n\n%s", strings.TrimSpace(last.Who), strings.TrimSpace(last.Text), output)
+	}
+	if req.Meta != nil {
+		if chat := req.Meta["chat"]; chat != "" {
+			text = fmt.Sprintf("**会话：%s**\n\n%s", chat, text)
+		}
+	}
+	return sendDingTalkMarkdown("💬 微信消息分析", text)
 }
 
 // notifyTestHandler 发一条 markdown 测试消息到钉钉，验证通知通道是否正常

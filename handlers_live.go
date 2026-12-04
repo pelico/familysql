@@ -88,6 +88,12 @@ func liveAnalyzeHandler(c *gin.Context) {
 		return
 	}
 	id, _ := res.LastInsertId()
+	// 异步推钉钉：分析完成即推送（通知模块未配置时静默跳过，失败只记日志不阻塞响应）
+	go func(reqCopy liveAnalyzeRequest, outputCopy string) {
+		if err := pushLiveAnalysis(reqCopy, outputCopy); err != nil {
+			fmt.Printf("[notify] live_reply 分析推送失败: %v\n", err)
+		}
+	}(req, output)
 	c.JSON(200, gin.H{"id": id, "output": output})
 }
 
