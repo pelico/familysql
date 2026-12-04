@@ -33,7 +33,7 @@
     border-bottom: 1px solid rgba(15,23,42,0.06);
   }
   .header-inner {
-    max-width: 1000px; margin: 0 auto;
+    max-width: 1400px; margin: 0 auto;
     padding: 12px 16px 10px;
   }
   .brand-row {
@@ -127,7 +127,7 @@
 
   /* ========== 主体容器 ========== */
   .main-wrap {
-    max-width: 1000px; margin: 0 auto;
+    max-width: 1400px; margin: 0 auto;
     padding: 18px 16px 48px;
   }
   .section-space > * + * { margin-top: 18px; }
@@ -850,16 +850,16 @@
     border-top: 1px solid rgba(15,23,42,0.06);
     flex-shrink: 0;
   }
-  /* 会话页内容统一到与 main-wrap / header 相同的内容宽度（1000px，大屏 1200px） */
+  /* 会话页内容统一到与 main-wrap / header 相同的内容宽度（1400px，大屏 1600px） */
   .fs-content {
     width: 100%;
-    max-width: 1000px;
+    max-width: 1400px;
     margin: 0 auto;
   }
 
   @media (min-width: 1024px) {
     .session-fullscreen { left: 200px; }
-    .fs-content { max-width: calc(1000px + 200px); }
+    .fs-content { max-width: calc(1400px + 200px); }
     .session-fs-body { padding: 24px 32px; }
     .session-fs-input { padding: 14px 32px; }
     .session-fs-header { padding: 12px 32px; }
@@ -946,7 +946,7 @@
     .app-header { margin-left: 200px; }
     .main-wrap {
       margin-left: 200px;
-      max-width: calc(1000px + 200px);
+      max-width: calc(1400px + 200px);
       padding-left: 32px;
       padding-right: 32px;
     }
@@ -1140,6 +1140,30 @@
           <button style="padding:6px 12px;font-size:11px;border:1px solid rgba(15,23,42,0.12);border-radius:7px;background:#fff;color:#475569;cursor:pointer;" onclick="renderDataMgmt()">刷新</button>
         </div>
         <div id="dataMgmt"></div>
+      </div>
+
+      <!-- 钉钉推送：配置存 DB，环境变量作兜底 -->
+      <div style="padding-top:12px;border-top:1px dashed rgba(15,23,42,0.08);">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:9px;">
+          <div>
+            <div style="font-size:12.5px;font-weight:700;color:#334155;">钉钉推送</div>
+            <div style="font-size:10.5px;color:#64748b;margin-top:2px;">配置保存在数据库，优先于环境变量 FAMILYSQL_NOTIFY_WEBHOOK / SECRET；实时分析推送与每周周报共用此通道。</div>
+          </div>
+          <button style="padding:6px 12px;font-size:11px;border:1px solid rgba(15,23,42,0.12);border-radius:7px;background:#fff;color:#475569;cursor:pointer;" onclick="renderNotifySettings()">刷新</button>
+        </div>
+        <div id="notifySettingsBox"></div>
+      </div>
+
+      <!-- 对话背景：per-chat 背景描述，live_reply 分析（chat_key 命中）时拼进提示词 -->
+      <div style="padding-top:12px;border-top:1px dashed rgba(15,23,42,0.08);">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:9px;">
+          <div>
+            <div style="font-size:12.5px;font-weight:700;color:#334155;">对话背景</div>
+            <div style="font-size:10.5px;color:#64748b;margin-top:2px;">给每个群/联系人配置专属背景描述；实时分析传入 chat_key 命中时自动拼进提示词，未配置走通用兜底。</div>
+          </div>
+          <button style="padding:6px 12px;font-size:11px;border:1px solid rgba(15,23,42,0.12);border-radius:7px;background:#fff;color:#475569;cursor:pointer;" onclick="renderChatContexts()">刷新</button>
+        </div>
+        <div id="chatContextsBox"></div>
       </div>
     </div>
   </div>
@@ -3500,6 +3524,8 @@ window.openSettings = function(){
   renderModePrompts();
   renderPeopleManager();
   renderDataMgmt();
+  renderNotifySettings();
+  renderChatContexts();
 };
 // ---- 人物管理（修复重复/错拼）----
 window.renderPeopleManager = async function(){
@@ -3610,6 +3636,147 @@ window.restoreModePrompt = async function(mode, btn){
     alert('恢复失败: '+e.message);
     btn.disabled=false;
   }
+};
+// ---- 钉钉推送配置（存 DB，env 作兜底）----
+window.renderNotifySettings = async function(){
+  const box = document.getElementById('notifySettingsBox');
+  if (!box) return;
+  box.innerHTML = '<div style="color:#94a3b8;font-size:11.5px;padding:8px 0;">加载中…</div>';
+  let cfg;
+  try {
+    cfg = await fetch('/api/notify-settings').then(r=>r.json());
+  } catch(e){
+    box.innerHTML = '<div style="color:#dc2626;font-size:11.5px;padding:8px 0;">加载失败: '+escapeHtml(e.message)+'</div>';
+    return;
+  }
+  const status = cfg.webhook
+    ? '<span style="background:#dcfce7;color:#166534;padding:2px 7px;border-radius:5px;font-size:10px;font-weight:600;">已配置 ✓</span>'
+    : '<span style="background:#fef3c7;color:#92400e;padding:2px 7px;border-radius:5px;font-size:10px;font-weight:600;">未配置（推送静默不启动）</span>';
+  box.innerHTML = `
+    <div style="display:flex;align-items:center;gap:7px;margin-bottom:8px;flex-wrap:wrap;">
+      <span style="font-size:11px;color:#64748b;">当前状态：</span>${status}
+      ${cfg.secret_set?'<span style="background:#dbeafe;color:#1e40af;padding:2px 7px;border-radius:5px;font-size:10px;font-weight:600;">已设置加签</span>':'<span style="background:#f1f5f9;color:#64748b;padding:2px 7px;border-radius:5px;font-size:10px;font-weight:600;">无加签</span>'}
+    </div>
+    <input id="nsWebhook" class="field" placeholder="钉钉机器人 webhook，如 https://oapi.dingtalk.com/robot/send?access_token=..." style="width:100%;padding:9px 11px;font-size:12px;margin-bottom:8px;box-sizing:border-box;" value="${escapeAttr(cfg.webhook||'')}">
+    <input id="nsSecret" class="field" type="password" placeholder="加签密钥${cfg.secret_set?'（已设置，留空表示不修改，填 - 清除）':'（可空）'}" style="width:100%;padding:9px 11px;font-size:12px;margin-bottom:9px;box-sizing:border-box;">
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <button class="btn-primary" style="padding:9px 14px;font-size:11.5px;" onclick="saveNotifySettings(this)">保存配置</button>
+      <button class="btn-ghost" style="padding:9px 14px;font-size:11.5px;" onclick="testNotify(this)">发送测试消息</button>
+    </div>`;
+};
+window.saveNotifySettings = async function(btn){
+  const webhook = (document.getElementById('nsWebhook')?.value||'').trim();
+  const secret = document.getElementById('nsSecret')?.value||'';
+  btn.disabled = true; const old = btn.textContent; btn.textContent='保存中…';
+  try {
+    const res = await fetch('/api/notify-settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({webhook, secret})});
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.error||'失败');
+    btn.textContent='已保存 ✓';
+    setTimeout(()=>{ btn.textContent=old; btn.disabled=false; },1500);
+    renderNotifySettings();
+  } catch(e){
+    alert('保存失败: '+e.message);
+    btn.textContent=old; btn.disabled=false;
+  }
+};
+window.testNotify = async function(btn){
+  btn.disabled = true; const old = btn.textContent; btn.textContent='发送中…';
+  try {
+    const res = await fetch('/api/notify/test',{method:'POST'});
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.error||'失败');
+    alert('✓ 测试消息已发送，请在钉钉群里查收。');
+  } catch(e){ alert('发送失败: '+e.message); }
+  btn.textContent=old; btn.disabled=false;
+};
+// ---- 对话背景（per-chat 背景，live_reply 分析时按 chat_key 拼进提示词）----
+let editingChatKey = null; // 当前正在编辑的 chat_key（null = 新增）
+window.renderChatContexts = async function(){
+  const box = document.getElementById('chatContextsBox');
+  if (!box) return;
+  box.innerHTML = '<div style="color:#94a3b8;font-size:11.5px;padding:8px 0;">加载中…</div>';
+  let list;
+  try {
+    list = await fetch('/api/chat-contexts').then(r=>r.json());
+  } catch(e){
+    box.innerHTML = '<div style="color:#dc2626;font-size:11.5px;padding:8px 0;">加载失败: '+escapeHtml(e.message)+'</div>';
+    return;
+  }
+  const rows = (Array.isArray(list)?list:[]).map(cc=>`
+    <div style="padding:9px 10px;border-bottom:1px solid rgba(15,23,42,0.05);">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+        <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+          <span style="font-size:12.5px;font-weight:700;color:#0f172a;">${escapeHtml(cc.chat_name||'(未命名)')}</span>
+          <span style="font-size:10.5px;color:#94a3b8;margin-left:6px;">${escapeHtml(cc.chat_key)}</span>
+        </div>
+        <div style="display:flex;gap:6px;flex-shrink:0;">
+          <button class="btn-ghost" style="padding:5px 10px;font-size:11px;" onclick="editChatContext('${escapeAttr(cc.chat_key)}')">编辑</button>
+          <button class="btn-ghost" style="padding:5px 10px;font-size:11px;color:#991b1b;" onclick="deleteChatContext('${escapeAttr(cc.chat_key)}')">删除</button>
+        </div>
+      </div>
+      ${cc.background?`<div style="font-size:11px;color:#64748b;margin-top:4px;line-height:1.5;">${escapeHtml(cc.background.length>80?cc.background.slice(0,80)+'…':cc.background)}</div>`:''}
+    </div>`).join('');
+  box.innerHTML = `
+    <div style="max-height:220px;overflow:auto;border:1px solid rgba(15,23,42,0.06);border-radius:10px;margin-bottom:10px;">${rows||'<div style="padding:12px;text-align:center;color:#94a3b8;font-size:11.5px;">还没有配置，先在下方新增。</div>'}</div>
+    <div id="chatContextForm">
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
+        <input id="ccKey" class="field" placeholder="对话唯一标识（群ID / wxid）" style="padding:9px 11px;font-size:12px;">
+        <input id="ccName" class="field" placeholder="显示名，如「家人群」" style="padding:9px 11px;font-size:12px;">
+      </div>
+      <textarea id="ccBackground" class="field" placeholder="该对话的专属背景描述（人物关系、群定位、回复口径等）" style="width:100%;padding:9px 11px;font-size:12px;line-height:1.6;box-sizing:border-box;margin-bottom:9px;"></textarea>
+      <div style="display:flex;gap:8px;">
+        <button class="btn-primary" style="padding:9px 14px;font-size:11.5px;" onclick="saveChatContext(this)">保存</button>
+        <button class="btn-ghost" style="padding:9px 14px;font-size:11.5px;display:none;" id="ccCancelBtn" onclick="cancelEditChatContext()">取消编辑</button>
+      </div>
+    </div>`;
+};
+window.editChatContext = function(chatKey){
+  fetch('/api/chat-contexts').then(r=>r.json()).then(list=>{
+    const cc = (list||[]).find(x=>x.chat_key===chatKey);
+    if (!cc) { alert('未找到该对话背景'); return; }
+    editingChatKey = chatKey;
+    document.getElementById('ccKey').value = cc.chat_key;
+    document.getElementById('ccName').value = cc.chat_name||'';
+    document.getElementById('ccBackground').value = cc.background||'';
+    document.getElementById('ccKey').readOnly = true; // 主键编辑场景下锁定
+    const cancel = document.getElementById('ccCancelBtn');
+    if (cancel) cancel.style.display='';
+    document.getElementById('chatContextForm').scrollIntoView({behavior:'smooth',block:'nearest'});
+  }).catch(e=>alert('加载失败: '+e.message));
+};
+window.cancelEditChatContext = function(){
+  editingChatKey = null;
+  renderChatContexts();
+};
+window.saveChatContext = async function(btn){
+  const chatKey = (document.getElementById('ccKey').value||'').trim();
+  const chatName = (document.getElementById('ccName').value||'').trim();
+  const background = document.getElementById('ccBackground').value||'';
+  if (!chatKey) { alert('对话唯一标识（chat_key）不能为空'); return; }
+  btn.disabled = true; const old = btn.textContent; btn.textContent='保存中…';
+  try {
+    const res = await fetch('/api/chat-contexts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({chat_key:chatKey, chat_name:chatName, background})});
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.error||'失败');
+    btn.textContent='已保存 ✓';
+    setTimeout(()=>{ btn.textContent=old; btn.disabled=false; },1500);
+    editingChatKey = null;
+    renderChatContexts();
+  } catch(e){
+    alert('保存失败: '+e.message);
+    btn.textContent=old; btn.disabled=false;
+  }
+};
+window.deleteChatContext = async function(chatKey){
+  if (!window.confirm('确定删除该对话背景？删除后该对话恢复走通用兜底提示词。')) return;
+  try {
+    const res = await fetch('/api/chat-contexts/'+encodeURIComponent(chatKey),{method:'DELETE'});
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.error||'失败');
+    if (editingChatKey===chatKey) editingChatKey=null;
+    renderChatContexts();
+  } catch(e){ alert('删除失败: '+e.message); }
 };
 window.closeSettings = function(){
   document.getElementById('settingsModal').classList.remove('open');

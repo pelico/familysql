@@ -1,8 +1,8 @@
 package main
 
 // 钉钉通知出口 + 每周家庭动态摘要。
-// 环境变量：
-//   - FAMILYSQL_NOTIFY_WEBHOOK：钉钉机器人 webhook，未配置则整个通知模块静默不启动
+// 配置来源（按优先级）：app_settings 表（设置页保存的 DB 配置）> 环境变量（部署兜底）：
+//   - FAMILYSQL_NOTIFY_WEBHOOK：钉钉机器人 webhook，DB 和 env 都未配置则整个通知模块静默不启动
 //   - FAMILYSQL_NOTIFY_SECRET：加签密钥（可空）
 //   - FAMILYSQL_DIGEST_HOUR：每周摘要触发小时（本地时间，默认 20）
 //
@@ -27,7 +27,8 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// 通知模块配置（进程启动时读一次，与 appToken 同样的方式）
+// 通知模块 env 兜底配置（进程启动时读一次，与 appToken 同样的方式）；
+// 设置页保存的 DB 配置（app_settings 表）优先生效，见 effectiveNotifyWebhook / effectiveNotifySecret
 var (
 	notifyWebhook    = getEnv("FAMILYSQL_NOTIFY_WEBHOOK", "")
 	notifySecret     = getEnv("FAMILYSQL_NOTIFY_SECRET", "")
@@ -36,8 +37,86 @@ var (
 
 // registerNotifyRoutes 注册钉钉通知相关路由（main.go 只调一行）
 func registerNotifyRoutes(r *gin.Engine) {
+	// app_settings 表：通用 KV 设置存储（幂等建表），钉钉推送等配置存这里，env 作兜底
+	db.Exec(`CREATE TABLE IF NOT EXISTS app_settings (
+		key TEXT PRIMARY KEY,
+		value TEXT,
+		updated_at TEXT DEFAULT (datetime('now','localtime'))
+	)`)
+	r.GET("/api/notify-settings", notifySettingsHandler)
+	r.POST("/api/notify-settings", saveNotifySettingsHandler)
 	r.POST("/api/notify/test", notifyTestHandler)
 	r.POST("/api/notify/digest", notifyDigestHandler)
+}
+
+// getAppSetting 读 app_settings 单条配置；无记录或查询失败返回空串
+func getAppSetting(key string) string {
+	var val string
+	if err := db.QueryRow("SELECT value FROM app_settings WHERE key=?", key).Scan(&val); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(val)
+}
+
+// setAppSetting 写入（覆盖）一条 app_settings 配置
+func setAppSetting(key, value string) error {
+	_, err := db.Exec("INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?,?,datetime('now','localtime'))", key, value)
+	return err
+}
+
+// effectiveNotifyWebhook 生效的钉钉 webhook：优先 DB（设置页保存的），为空回落环境变量
+func effectiveNotifyWebhook() string {
+	if v := getAppSetting("notify_webhook"); v != "" {
+		return v
+	}
+	return notifyWebhook
+}
+
+// effectiveNotifySecret 生效的钉钉加签密钥：优先 DB，为空回落环境变量
+func effectiveNotifySecret() string {
+	if v := getAppSetting("notify_secret"); v != "" {
+		return v
+	}
+	return notifySecret
+}
+
+// notifySettingsHandler 查看当前钉钉推送配置（secret 只回是否已设置，不回传明文）
+func notifySettingsHandler(c *gin.Context) {
+	c.JSON(200, gin.H{
+		"webhook":    effectiveNotifyWebhook(),
+		"secret_set": effectiveNotifySecret() != "",
+	})
+}
+
+// saveNotifySettingsHandler 保存钉钉推送配置到 app_settings：
+//   - webhook 直接覆盖保存（空串 = 清除 DB 配置，回落 env）
+//   - secret 特殊语义：空串 = 不修改；"-" = 清除 DB 配置（回落 env）
+func saveNotifySettingsHandler(c *gin.Context) {
+	var body struct {
+		Webhook string `json:"webhook"`
+		Secret  string `json:"secret"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
+		return
+	}
+	if err := setAppSetting("notify_webhook", strings.TrimSpace(body.Webhook)); err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
+	if body.Secret == "-" {
+		// 明确清除 DB 里的加签密钥（回落 env）
+		if err := setAppSetting("notify_secret", ""); err != nil {
+			c.JSON(500, gin.H{"error": err.Error()})
+			return
+		}
+	} else if strings.TrimSpace(body.Secret) != "" {
+		if err := setAppSetting("notify_secret", strings.TrimSpace(body.Secret)); err != nil {
+			c.JSON(500, gin.H{"error": err.Error()})
+			return
+		}
+	}
+	c.JSON(200, gin.H{"ok": true})
 }
 
 // livePushTimes live_reply 推送滑动窗口限流（钉钉机器人上限 20 条/分钟，留余量）
@@ -50,7 +129,7 @@ var (
 // 通知未配置时静默返回（此时调用方——微信桥——只投递不推送的形态）；
 // 带滑动窗口限流，防止消息风暴触发钉钉机器人频控。
 func pushLiveAnalysis(req liveAnalyzeRequest, output string) error {
-	if notifyWebhook == "" {
+	if effectiveNotifyWebhook() == "" {
 		return nil
 	}
 	livePushSaveMu.Lock()
@@ -85,8 +164,8 @@ func pushLiveAnalysis(req liveAnalyzeRequest, output string) error {
 
 // notifyTestHandler 发一条 markdown 测试消息到钉钉，验证通知通道是否正常
 func notifyTestHandler(c *gin.Context) {
-	if notifyWebhook == "" {
-		c.JSON(400, gin.H{"error": "FAMILYSQL_NOTIFY_WEBHOOK 未配置"})
+	if effectiveNotifyWebhook() == "" {
+		c.JSON(400, gin.H{"error": "钉钉 webhook 未配置（设置页和环境变量均未设置）"})
 		return
 	}
 	if err := sendDingTalkMarkdown("familysql 通知测试", "### 通知测试\n\n这是 familysql 发出的测试消息，收到即表示钉钉通知通道正常。"); err != nil {
@@ -98,8 +177,8 @@ func notifyTestHandler(c *gin.Context) {
 
 // notifyDigestHandler 手动触发一次每周摘要（方便测试），复用 runWeeklyDigest
 func notifyDigestHandler(c *gin.Context) {
-	if notifyWebhook == "" {
-		c.JSON(400, gin.H{"error": "FAMILYSQL_NOTIFY_WEBHOOK 未配置"})
+	if effectiveNotifyWebhook() == "" {
+		c.JSON(400, gin.H{"error": "钉钉 webhook 未配置（设置页和环境变量均未设置）"})
 		return
 	}
 	output, err := runWeeklyDigest()
@@ -111,9 +190,10 @@ func notifyDigestHandler(c *gin.Context) {
 }
 
 // startWeeklyDigestScheduler 启动每周摘要定时检查（每分钟一次）。
-// FAMILYSQL_NOTIFY_WEBHOOK 未配置时整个通知模块静默不启动。
+// DB 和环境变量都没有配置 webhook 时整个通知模块静默不启动；
+// 已启动后每次循环动态读取生效配置（设置页保存后无需重启即生效）。
 func startWeeklyDigestScheduler() {
-	if notifyWebhook == "" {
+	if effectiveNotifyWebhook() == "" {
 		return
 	}
 	hour, err := strconv.Atoi(strings.TrimSpace(notifyDigestHour))
@@ -125,7 +205,8 @@ func startWeeklyDigestScheduler() {
 		for {
 			now := time.Now()
 			today := now.Format("2006-01-02")
-			if now.Weekday() == time.Monday && now.Hour() == hour && sentDate != today {
+			// 每次循环动态判断生效 webhook：DB 配置随时可改，避免用启动时的旧值
+			if now.Weekday() == time.Monday && now.Hour() == hour && sentDate != today && effectiveNotifyWebhook() != "" {
 				// 先标记再触发：失败只记日志，避免同一小时内每分钟重试
 				sentDate = today
 				if _, err := runWeeklyDigest(); err != nil {
@@ -141,8 +222,8 @@ func startWeeklyDigestScheduler() {
 // 查最近 7 天 events（status 任意，按时间倒序）→ mode_prompt(weekly_digest) 调 LLM →
 // 写 analyses（mode=weekly_digest）→ 推钉钉 markdown。返回 LLM 输出文本。
 func runWeeklyDigest() (string, error) {
-	if notifyWebhook == "" {
-		return "", fmt.Errorf("FAMILYSQL_NOTIFY_WEBHOOK 未配置")
+	if effectiveNotifyWebhook() == "" {
+		return "", fmt.Errorf("钉钉 webhook 未配置（设置页和环境变量均未设置）")
 	}
 	// 1. 查最近 7 天事件（status 任意，按时间倒序，限 200 条兜底）
 	rows, err := db.Query(
@@ -205,15 +286,15 @@ func runWeeklyDigest() (string, error) {
 }
 
 // sendDingTalkMarkdown 推送 markdown 消息到钉钉机器人。
-// 配置了 FAMILYSQL_NOTIFY_SECRET 时走标准加签：timestamp+"\n"+secret 的 HmacSHA256 → base64 → urlencode。
+// 配置了加签密钥（DB 或 env）时走标准加签：timestamp+"\n"+secret 的 HmacSHA256 → base64 → urlencode。
 func sendDingTalkMarkdown(title, text string) error {
-	if notifyWebhook == "" {
-		return fmt.Errorf("FAMILYSQL_NOTIFY_WEBHOOK 未配置")
+	webhook := effectiveNotifyWebhook()
+	if webhook == "" {
+		return fmt.Errorf("钉钉 webhook 未配置（设置页和环境变量均未设置）")
 	}
-	webhook := notifyWebhook
-	if notifySecret != "" {
+	if secret := effectiveNotifySecret(); secret != "" {
 		ts := time.Now().UnixMilli()
-		webhook = fmt.Sprintf("%s&timestamp=%d&sign=%s", notifyWebhook, ts, dingTalkSign(ts, notifySecret))
+		webhook = fmt.Sprintf("%s&timestamp=%d&sign=%s", webhook, ts, dingTalkSign(ts, secret))
 	}
 	body := map[string]interface{}{
 		"msgtype": "markdown",

@@ -20,6 +20,7 @@ type liveAnalyzeRequest struct {
 	Messages     []liveChatMessage `json:"messages" binding:"required"` // 近期对话（按时间顺序）
 	Facts        []string          `json:"facts"`  // 调用方预取的长期事实行
 	Meta         map[string]string `json:"meta"`   // 可选元信息（如 source、chat）
+	ChatKey      string            `json:"chat_key"` // 对话唯一标识（群ID/wxid）；命中 chat_contexts 时把该对话专属背景拼进 system
 }
 
 // liveChatMessage 近期对话中的一条消息
@@ -32,7 +33,97 @@ type liveChatMessage struct {
 func registerLiveRoutes(r *gin.Engine) {
 	// analyses 表 meta 列：给 live_reply 存调用方元信息用（幂等列迁移，列已存在时报错静默忽略）
 	db.Exec(`ALTER TABLE analyses ADD COLUMN meta TEXT`)
+	// chat_contexts 表：每个对话（群ID/wxid）的专属背景描述，live_reply 分析时拼进 system 提示词（幂等建表）
+	db.Exec(`CREATE TABLE IF NOT EXISTS chat_contexts (
+		chat_key TEXT PRIMARY KEY,
+		chat_name TEXT,
+		background TEXT,
+		updated_at TEXT DEFAULT (datetime('now','localtime'))
+	)`)
+	// 对话背景 CRUD（设置页管理用）
+	r.GET("/api/chat-contexts", listChatContextsHandler)
+	r.POST("/api/chat-contexts", upsertChatContextHandler)
+	r.DELETE("/api/chat-contexts/:chat_key", deleteChatContextHandler)
 	r.POST("/api/analyze/live", liveAnalyzeHandler)
+}
+
+// listChatContextsHandler 返回全部对话背景配置（按更新时间倒序）
+func listChatContextsHandler(c *gin.Context) {
+	rows, err := db.Query("SELECT chat_key, chat_name, background, updated_at FROM chat_contexts ORDER BY datetime(updated_at) DESC")
+	if err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
+	defer rows.Close()
+	res := []map[string]interface{}{}
+	for rows.Next() {
+		var chatKey string
+		var nameP, bgP, updatedAtP *string
+		if err := rows.Scan(&chatKey, &nameP, &bgP, &updatedAtP); err != nil {
+			continue
+		}
+		name, bg, updatedAt := "", "", ""
+		if nameP != nil { name = *nameP }
+		if bgP != nil { bg = *bgP }
+		if updatedAtP != nil { updatedAt = *updatedAtP }
+		res = append(res, map[string]interface{}{
+			"chat_key": chatKey, "chat_name": name, "background": bg, "updated_at": updatedAt,
+		})
+	}
+	c.JSON(200, res)
+}
+
+// upsertChatContextHandler 新增/更新一条对话背景（chat_key 为主键，重复即覆盖）
+func upsertChatContextHandler(c *gin.Context) {
+	var body struct {
+		ChatKey    string `json:"chat_key" binding:"required"`
+		ChatName   string `json:"chat_name"`
+		Background string `json:"background"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
+		return
+	}
+	body.ChatKey = strings.TrimSpace(body.ChatKey)
+	if body.ChatKey == "" {
+		c.JSON(400, gin.H{"error": "chat_key 不能为空"})
+		return
+	}
+	_, err := db.Exec(
+		`INSERT INTO chat_contexts (chat_key, chat_name, background) VALUES (?,?,?)
+		 ON CONFLICT(chat_key) DO UPDATE SET chat_name=excluded.chat_name, background=excluded.background, updated_at=datetime('now','localtime')`,
+		body.ChatKey, body.ChatName, body.Background,
+	)
+	if err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(200, gin.H{"ok": true})
+}
+
+// deleteChatContextHandler 删除一条对话背景配置
+func deleteChatContextHandler(c *gin.Context) {
+	if _, err := db.Exec("DELETE FROM chat_contexts WHERE chat_key=?", c.Param("chat_key")); err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(200, gin.H{"ok": true})
+}
+
+// chatBackgroundByKey 查某对话的专属背景描述；未配置或查询失败返回空串（通用兜底，不影响原行为）
+func chatBackgroundByKey(chatKey string) string {
+	chatKey = strings.TrimSpace(chatKey)
+	if chatKey == "" {
+		return ""
+	}
+	var bg *string
+	if err := db.QueryRow("SELECT background FROM chat_contexts WHERE chat_key=?", chatKey).Scan(&bg); err != nil {
+		return ""
+	}
+	if bg == nil {
+		return ""
+	}
+	return strings.TrimSpace(*bg)
 }
 
 // liveAnalyzeHandler 机器触发的实时回复分析：
@@ -69,8 +160,13 @@ func liveAnalyzeHandler(c *gin.Context) {
 	for _, m := range req.Messages {
 		fmt.Fprintf(&sb, "%s: %s\n", strings.TrimSpace(m.Who), strings.TrimSpace(m.Text))
 	}
+	// system：mode 提示词 + （chat_key 命中 chat_contexts 时的）对话专属背景；未命中保持通用提示词
+	systemPrompt := getEffectiveModePrompt("live_reply")
+	if bg := chatBackgroundByKey(req.ChatKey); bg != "" {
+		systemPrompt += "\n\n【本对话专属背景】\n" + bg
+	}
 	msgs := []APIMessage{
-		{Role: "system", Content: getEffectiveModePrompt("live_reply")},
+		{Role: "system", Content: systemPrompt},
 		{Role: "user", Content: sb.String()},
 	}
 	output, err := callLLMByProfile(p, msgs)
