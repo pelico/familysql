@@ -149,10 +149,29 @@ func pushLiveAnalysis(req liveAnalyzeRequest, output string) error {
 	livePushSaveMu.Unlock()
 
 	// 组装推送文本：会话名 + 最新一条消息引用 + 分析输出
-	text := output
+	lastWho, lastText := "", ""
 	if len(req.Messages) > 0 {
 		last := req.Messages[len(req.Messages)-1]
-		text = fmt.Sprintf("> %s：%s\n\n%s", strings.TrimSpace(last.Who), strings.TrimSpace(last.Text), output)
+		lastWho = strings.TrimSpace(last.Who)
+		lastText = strings.TrimSpace(last.Text)
+	}
+	// 分级推送：首行含【无需回应】→ 寒暄类消息只推一行轻通知，避免刷屏
+	firstLine := output
+	if i := strings.IndexByte(output, '\n'); i >= 0 {
+		firstLine = output[:i]
+	}
+	if strings.Contains(firstLine, "无需回应") {
+		text := fmt.Sprintf("> %s：%s\n\n【无需回应】寒暄/无需回复，已归档。", lastWho, lastText)
+		if req.Meta != nil {
+			if chat := req.Meta["chat"]; chat != "" {
+				text = fmt.Sprintf("**会话：%s**\n\n%s", chat, text)
+			}
+		}
+		return sendDingTalkMarkdown("💬 微信消息（无需回应）", text)
+	}
+	text := output
+	if lastText != "" {
+		text = fmt.Sprintf("> %s：%s\n\n%s", lastWho, lastText, output)
 	}
 	if req.Meta != nil {
 		if chat := req.Meta["chat"]; chat != "" {

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -45,6 +46,22 @@ func registerLiveRoutes(r *gin.Engine) {
 	r.POST("/api/chat-contexts", upsertChatContextHandler)
 	r.DELETE("/api/chat-contexts/:chat_key", deleteChatContextHandler)
 	r.POST("/api/analyze/live", liveAnalyzeHandler)
+	// 旧自定义 live_reply 提示词迁移：补充【需回应/无需回应】分级标记规则（幂等：
+	// 已含标记则跳过；用户手改过的内容保留原文仅追加，不覆盖）
+	if custom := queryModePromptRaw("live_reply"); custom != "" && !strings.Contains(custom, "无需回应") {
+		db.Exec("UPDATE mode_prompts SET prompt_text=?, updated_at=? WHERE mode=?",
+			custom+"\n\n【分级标记（系统补充）】\n第一行先输出【需回应】或【无需回应】：最新一条消息有具体的事/请求/问题/情绪 → 需回应；纯寒暄、语气词、表情或明显无需回复 → 无需回应（建议段写『无』）",
+			time.Now().UTC().Format(time.RFC3339), "live_reply")
+	}
+}
+
+// queryModePromptRaw 读 mode_prompts 表里某 mode 的原始自定义文本；无记录返回空串
+func queryModePromptRaw(mode string) string {
+	var custom string
+	if err := db.QueryRow("SELECT prompt_text FROM mode_prompts WHERE mode=?", mode).Scan(&custom); err != nil {
+		return ""
+	}
+	return custom
 }
 
 // listChatContextsHandler 返回全部对话背景配置（按更新时间倒序）
