@@ -272,6 +272,10 @@ func main() {
 	r.StaticFile("/", "./public/index.html")
 	// 扩展路由：图片存储 / 导出 / 备份 / 统计 / 回填追踪
 	registerExtrasRoutes(r)
+	// 扩展路由：live_reply 实时回复分析（机器触发）
+	registerLiveRoutes(r)
+	// 扩展路由：钉钉通知测试 / 手动触发每周摘要
+	registerNotifyRoutes(r)
 	// 启动时自动备份（每天首次启动备份一次）
 	autoBackupToday()
 
@@ -1011,7 +1015,7 @@ func main() {
 	// mode 提示词管理：允许在设置里覆盖代码内置的默认 prompt，改完不用重新部署
 	// =====================================================
 	r.GET("/api/mode-prompts", func(c *gin.Context) {
-		modes := []string{"pattern_query", "contradiction_check", "hypothesis_only", "review", "response_draft", "daily_connect"}
+		modes := []string{"pattern_query", "contradiction_check", "hypothesis_only", "review", "response_draft", "daily_connect", "live_reply", "weekly_digest"}
 		var res []map[string]interface{}
 		for _, m := range modes {
 			var custom, updatedAt string
@@ -1064,6 +1068,8 @@ func main() {
 
 	_ = json.Marshal // 防止未使用 import 告警（后续 handlers_analyze.go 里要用，但这里也 import 了）
 	_ = strconv.Itoa // 同上
+	// 每周家庭动态摘要定时任务（FAMILYSQL_NOTIFY_WEBHOOK 未配置时静默不启动）
+	startWeeklyDigestScheduler()
 	r.Run(":" + getEnv("PORT", "18080"))
 }
 

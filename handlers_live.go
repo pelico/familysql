@@ -1,0 +1,123 @@
+package main
+
+// live_reply 实时回复分析：无交互、机器触发的单次分析 API（如微信插件把家庭群最新对话推过来）。
+// 与会话式分析的区别：
+//   - 不查 events 表，facts 由调用方预取后传入（handler 保持薄）
+//   - 调第一个活跃 LLM profile，结果写 analyses（mode=live_reply），同步返回 {id, output}
+//   - LLM 失败/超时返回 502 JSON error，不写 analyses
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/gin-gonic/gin"
+)
+
+// liveAnalyzeRequest POST /api/analyze/live 请求体
+type liveAnalyzeRequest struct {
+	Participants []string          `json:"participants"` // 参与者名（仅拼进提示词，便于 LLM 对齐角色）
+	Messages     []liveChatMessage `json:"messages" binding:"required"` // 近期对话（按时间顺序）
+	Facts        []string          `json:"facts"`  // 调用方预取的长期事实行
+	Meta         map[string]string `json:"meta"`   // 可选元信息（如 source、chat）
+}
+
+// liveChatMessage 近期对话中的一条消息
+type liveChatMessage struct {
+	Who  string `json:"who"`
+	Text string `json:"text"`
+}
+
+// registerLiveRoutes 注册 live_reply 相关路由（main.go 只调一行，参照 registerExtrasRoutes 的方式）
+func registerLiveRoutes(r *gin.Engine) {
+	// analyses 表 meta 列：给 live_reply 存调用方元信息用（幂等列迁移，列已存在时报错静默忽略）
+	db.Exec(`ALTER TABLE analyses ADD COLUMN meta TEXT`)
+	r.POST("/api/analyze/live", liveAnalyzeHandler)
+}
+
+// liveAnalyzeHandler 机器触发的实时回复分析：
+// mode_prompt(live_reply) → 拼 facts 段 + 对话记录段（逐行 "who: text"）→ 调激活 LLM → 写 analyses → 返回 {id, output}
+func liveAnalyzeHandler(c *gin.Context) {
+	var req liveAnalyzeRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
+		return
+	}
+	if len(req.Messages) == 0 {
+		c.JSON(400, gin.H{"error": "messages 不能为空"})
+		return
+	}
+	p, err := firstActiveProfile()
+	if err != nil {
+		c.JSON(502, gin.H{"error": err.Error()})
+		return
+	}
+	// 拼 facts 段 + 对话记录段
+	var sb strings.Builder
+	if len(req.Participants) > 0 {
+		fmt.Fprintf(&sb, "参与者：%s\n", strings.Join(req.Participants, ", "))
+	}
+	if len(req.Facts) > 0 {
+		sb.WriteString("\n【长期事实库背景】\n")
+		for _, f := range req.Facts {
+			if line := strings.TrimSpace(f); line != "" {
+				sb.WriteString(line + "\n")
+			}
+		}
+	}
+	sb.WriteString("\n【近期对话记录（按时间顺序）】\n")
+	for _, m := range req.Messages {
+		fmt.Fprintf(&sb, "%s: %s\n", strings.TrimSpace(m.Who), strings.TrimSpace(m.Text))
+	}
+	msgs := []APIMessage{
+		{Role: "system", Content: getEffectiveModePrompt("live_reply")},
+		{Role: "user", Content: sb.String()},
+	}
+	output, err := callLLMByProfile(p, msgs)
+	if err != nil {
+		c.JSON(502, gin.H{"error": err.Error()})
+		return
+	}
+	// 写 analyses：mode=live_reply；participants/meta 序列化进 meta 列（表里没有专用 meta 字段）
+	res, err := db.Exec(
+		"INSERT INTO analyses (agent_used, output, mode, prompt_version, meta) VALUES (?,?,?,?,?)",
+		fmt.Sprintf("live:%s(%s)", p.Name, p.Model), output, "live_reply", promptVersion, nullStr(liveMetaJSON(req)),
+	)
+	if err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
+	id, _ := res.LastInsertId()
+	c.JSON(200, gin.H{"id": id, "output": output})
+}
+
+// liveMetaJSON 把 participants + meta 序列化为 JSON（都为空时返回空串，由 nullStr 转 NULL）
+func liveMetaJSON(req liveAnalyzeRequest) string {
+	if len(req.Participants) == 0 && len(req.Meta) == 0 {
+		return ""
+	}
+	buf, _ := json.Marshal(map[string]interface{}{
+		"participants": req.Participants,
+		"meta":         req.Meta,
+	})
+	return string(buf)
+}
+
+// firstActiveProfile 取第一个活跃 LLM profile（供机器触发的单次分析复用）。
+// 没有活跃 profile 时回退环境变量 LLM_API_BASE / LLM_API_KEY / LLM_MODEL（与会话分析同样的降级方式）。
+func firstActiveProfile() (LLMProfile, error) {
+	profiles, err := listActiveProfiles()
+	if err != nil {
+		return LLMProfile{}, err
+	}
+	if len(profiles) > 0 {
+		return profiles[0], nil
+	}
+	envBase := getEnv("LLM_API_BASE", "")
+	envKey := getEnv("LLM_API_KEY", "")
+	envModel := getEnv("LLM_MODEL", "")
+	if envBase != "" && envKey != "" && envModel != "" {
+		return LLMProfile{ID: 0, Name: "(默认)", APIBase: envBase, APIKey: envKey, Model: envModel, IsActive: 1}, nil
+	}
+	return LLMProfile{}, fmt.Errorf("没有可用的 LLM 配置：请先在「AI 分析-模型配置」里新增并激活，或配置环境变量 LLM_API_BASE / LLM_API_KEY / LLM_MODEL")
+}

@@ -105,6 +105,8 @@ var validModes = map[string]bool{
 	"response_draft":      true,
 	"daily_connect":       true,
 	"causal_query":        true, // 归因假设：提问"为什么" → 生成可评判的归因假设
+	"live_reply":          true, // 实时回复分析（机器触发 /api/analyze/live），提示词可在 mode_prompts 定制
+	"weekly_digest":       true, // 每周家庭动态摘要（定时/手动触发），提示词可在 mode_prompts 定制
 }
 
 // modeSystemPrompt 按 mode 给出系统提示（prompt_version = "1.0" 固定版本，后续升级可记录）
@@ -204,6 +206,17 @@ func modeSystemPrompt(mode string) string {
   ],
   "uncertainty": "整体不确定性总结（数据范围、缺失信息、对结论的影响）"
 }`
+	case "live_reply":
+		return `你是家庭沟通实时分析助手。根据长期事实库背景（若提供）和近期对话记录，输出：
+【意图】最新一条消息的意图与情绪（50字内）
+【建议1/2/3】给『我』的回复建议（不同风格，每条不超过30字）
+【自省】若『我』最近的发言有情绪化或欠妥表达，指出并给一句改进版；没有则写『无』
+角色名以消息记录中出现的名字为准。`
+	case "weekly_digest":
+		return `你是家庭动态周报助手。根据本周家庭事件记录，输出：
+【本周概览】3-5 条要点
+【情绪趋势】各家庭成员的状态变化观察（基于事实，不诊断）
+【下周建议】1-3 条轻松、积极的小建议`
 	default:
 		return `你是客观的事实整理助理。只做事实汇总，不下定性结论。每条结论标注对应 event_id。`
 	}
